@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **One node process per session, not two.** The launcher runs the monitor in its own
+  process instead of forking a detached `monitor.js`: node's baseline alone is ~40 MiB, so
+  every wrapped session paid it twice. The status file now records the monitoring pid
+  (`monitorPid`); `reconcile` counts a launcher named there as covering its pane, and
+  `exclude-self` releases it. **SIGUSR2 releases the pane**: the in-process monitor stops
+  and clears its status file while claude keeps running, so an updater can arm a fresh
+  `monitor.js` on new code (as `reconcile` does) without restarting the session. A
+  standalone `monitor.js` (reconcile's arm) treats SIGUSR2 the same way and exits.
 - **The wait after a usage-limit reset is now a random 60–600 s instead of a flat 60 s.**
   Each wait picks a margin between `marginSeconds` and the new `marginMaxSeconds` (default
   600), so sessions sharing a limit don't all retry the second it resets. Set the two equal

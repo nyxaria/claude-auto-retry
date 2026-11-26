@@ -51,14 +51,14 @@ You type "claude"
        ▼
   Shell function (injected in .bashrc/.zshrc)
        │
-       ├─ Already in tmux? ──▶ Start background monitor
-       │                        Launch claude with full TUI
+       ├─ Already in tmux? ──▶ Launch claude with full TUI
+       │                        Monitor it from the launcher's own process
        │
        └─ Not in tmux? ──▶ Create tmux session transparently
                              Launch claude + monitor inside
                              Attach (looks the same to you)
 
-  MONITOR (background, ~0% CPU):
+  MONITOR (in the launcher, ~0% CPU):
        │
        ├─ Polls tmux pane every 5 seconds
        ├─ Detects rate limit text
@@ -638,10 +638,13 @@ Notes for agents:
 
 ## Keeping monitors alive
 
-Each `claude` you launch through the wrapper gets its own background monitor. Monitors
-are detached processes with no supervising service, so if one is killed — or a `claude`
-is started outside the wrapper — that session ends up unmonitored, and only *new*
-sessions get a monitor. Two commands restore and maintain full coverage:
+Each `claude` you launch through the wrapper is monitored from the launcher process that
+started it (one node process per session; the pane's status file names it as
+`monitorPid`). Sending that launcher SIGUSR2 releases the pane: the monitor stops and
+clears its status, claude keeps running. A `claude` started outside the wrapper, or one
+whose monitor was released or killed, is unmonitored, and only *new* sessions get a
+monitor. Two commands restore and maintain full coverage; a monitor they arm is a
+detached `monitor.js` process:
 
 - **`reconcile`** re-arms a monitor for every live tmux pane running `claude` that isn't
   already covered. It maps each `claude` to its pane from live process state, keeps one

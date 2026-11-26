@@ -85,6 +85,11 @@ export async function clearStatus(paneKey, dir = STATUS_DIR) {
 // maxAgeSeconds is intentionally generous (default 5 minutes) — comfortably above any
 // sane pollIntervalSeconds so a live monitor's own file is never swept out from under it.
 // Called best-effort on monitor startup and from `claude-auto-retry uninstall`.
+function isAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (err) { return err.code === 'EPERM'; }
+}
+
 export async function sweepStaleStatus(dir = STATUS_DIR, maxAgeSeconds = 300) {
   let entries;
   try {
@@ -99,6 +104,10 @@ export async function sweepStaleStatus(dir = STATUS_DIR, maxAgeSeconds = 300) {
     if (name.endsWith('.json')) {
       try {
         const data = JSON.parse(await readFile(file, 'utf-8'));
+        // A file whose monitoring process still runs is that monitor's, however old: a
+        // launcher just woken from sleep rewrites it on its next tick, and reconcile reads
+        // it to know the pane is covered meanwhile.
+        if (isAlive(data.monitorPid)) continue;
         if (typeof data.updatedAt !== 'number' || now - data.updatedAt > maxAgeSeconds) {
           await unlink(file);
           removed++;

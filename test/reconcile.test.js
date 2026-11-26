@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { writeFile, unlink, readFile, mkdtemp, rm } from 'node:fs/promises';
 import {
   parsePanes, parseProcesses, parseRunningMonitors, planReconcile, runningFromPgrep,
-  pruneExcludeEntries, acquireLock, processStartToken,
+  pruneExcludeEntries, acquireLock, processStartToken, inProcessMonitors,
 } from '../src/reconcile.js';
 
 const RECONCILE_URL = new URL('../src/reconcile.js', import.meta.url).href;
@@ -531,5 +531,50 @@ describe('planReconcile', () => {
       { pid: 4420, ppid: 4410, stat: 'Sl+', comm: 'node', args: 'node /app/build.js' }, // not claude
     ];
     assert.deepEqual(planReconcile({ panes, processes, running: new Map() }).arm, []);
+  });
+});
+
+// A launcher runs its pane's monitor in its own process (no monitor.js to pgrep for); it
+// covers the pane when the pane's status file names that launcher as the monitoring pid.
+describe('inProcessMonitors', () => {
+  const panes = [{ pane: '%1', panePid: 100, socket: '/tmp/tmux-501/default' }, { pane: '%2', panePid: 300 }];
+  const processes = [
+    { pid: 100, ppid: 1, stat: 'Ss', comm: '/bin/zsh', args: '-zsh' },
+    { pid: 110, ppid: 100, stat: 'S+', comm: 'node', args: 'node /x/src/launcher.js --resume' },
+    { pid: 120, ppid: 110, stat: 'S+', comm: 'claude', args: 'claude --resume' },
+    { pid: 300, ppid: 1, stat: 'Ss', comm: '/bin/zsh', args: '-zsh' },
+    { pid: 310, ppid: 300, stat: 'S+', comm: 'node', args: 'node /x/src/launcher.js' },
+    { pid: 320, ppid: 310, stat: 'S+', comm: 'claude', args: 'claude' },
+  ];
+
+  it('maps a launcher named by its pane status to that pane and its claude', async () => {
+    const statuses = { '%1': { monitorPid: 110 }, '%2': { status: 'monitoring' } };
+    const seen = [];
+    const running = await inProcessMonitors(panes, processes, async (pane, socket) => {
+      seen.push([pane, socket]);
+      return statuses[pane];
+    });
+    assert.deepEqual([...running], [['%1 120', 110]]);
+    assert.deepEqual(seen[0], ['%1', '/tmp/tmux-501/default']);
+  });
+
+  it('a status naming a pid that is not a launcher in the pane covers nothing (stale file, reused pid)', async () => {
+    const running = await inProcessMonitors(panes, processes, async (pane) => (pane === '%1' ? { monitorPid: 310 } : null));
+    assert.equal(running.size, 0);
+  });
+
+  it('finds a launcher whose comm is node\'s truncated full path (macOS ps)', async () => {
+    const mac = processes.map(p => (p.pid === 110
+      ? { ...p, comm: '/opt/homebrew/Ce', args: '/opt/homebrew/Cellar/node/26.8.1/bin/node /x/src/launcher.js --resume' }
+      : p));
+    const running = await inProcessMonitors(panes, mac, async (pane) => (pane === '%1' ? { monitorPid: 110 } : null));
+    assert.deepEqual([...running], [['%1 120', 110]]);
+  });
+
+  it('feeds planReconcile so a launcher-monitored pane is not armed again', async () => {
+    const running = await inProcessMonitors(panes, processes, async (pane) => (pane === '%1' ? { monitorPid: 110 } : null));
+    const { arm, skipped } = planReconcile({ panes, processes, running });
+    assert.deepEqual(arm, [{ pane: '%2', pid: 320 }]);
+    assert.equal(skipped.find(s => s.pane === '%1').reason, 'already monitored');
   });
 });

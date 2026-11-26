@@ -4,7 +4,7 @@ import { capturePane, sendKeys, sendKey, getPaneCommand, isProcessForeground } f
 import { loadConfig, pickMarginSeconds, pickRetryDelaySeconds } from './config.js';
 import { createLogger } from './logger.js';
 import { readStopFailureEvent, clearStopFailureEvent, isRetryableError } from './events.js';
-import { writeStatus, clearStatus, sweepStaleStatus } from './status-file.js';
+import { writeStatus, clearStatus, sweepStaleStatus, STATUS_DIR } from './status-file.js';
 import { createAccountReader, ACCOUNT_SETTLE_MS, ACCOUNT_CHANGE_RECENT_MS } from './account.js';
 import { writeSnapshot } from './snapshot.js';
 
@@ -797,35 +797,77 @@ function idleSnapshot(state, stripped, raw, config) {
   return 'idle-snapshot';
 }
 
-export async function startMonitor(pane, pid) {
-  const config = await loadConfig();
-  const logger = createLogger();
+// Watches `pane` until claude (`pid`) exits. Run as its own process (`node monitor.js`,
+// the reconcile timer's arm) it exits with the monitor; run inside the launcher
+// (`inProcess`, one node process per session instead of two) it never exits the process
+// or takes a signal: the caller owns both. Either way it resolves to a handle:
+//   stopped    resolves with why the monitor stopped: 'exit' (claude is gone), 'errors'
+//              (MAX_CONSECUTIVE_ERRORS ticks failed in a row) or 'released';
+//   release()  stops it, lets a tick in flight finish, clears the status file and resolves
+//              once done, so whoever takes the pane over (a fresh monitor on updated code,
+//              or nobody after exclude-self) never races it. SIGUSR2 is the signal for it.
+// The options other than inProcess are the test seams: tmux, the clock-free claude check,
+// the logger, the config and the status directory.
+export async function startMonitor(pane, pid, {
+  inProcess = false, config: givenConfig, logger: givenLogger, adapter, isAlive: givenIsAlive,
+  statusDir = STATUS_DIR,
+} = {}) {
+  const config = givenConfig || await loadConfig();
+  const logger = givenLogger || createLogger();
   const state = createMonitorState();
   let consecutiveErrors = 0;
   const MAX_CONSECUTIVE_ERRORS = 10;
 
-  await logger.info(`Monitor started for pane ${pane} (claude PID: ${pid})`);
+  await logger.info(`Monitor started for pane ${pane} (claude PID: ${pid}${inProcess ? ', in the launcher' : ''})`);
 
   // Best-effort GC of status files left behind by monitors that died without cleaning up
   // (SIGKILL, host sleep/crash). Runs once per monitor start, not per tick.
-  sweepStaleStatus().catch(() => {});
+  sweepStaleStatus(statusDir).catch(() => {});
 
-  let shuttingDown = false;
-  const shutdown = (signal) => {
-    if (shuttingDown) return;
-    shuttingDown = true;
+  let stoppedWith = null;
+  let resolveStopped;
+  const stopped = new Promise((r) => { resolveStopped = r; });
+  let timer = null;
+  let inFlight = null;
+  const stop = (reason) => {
+    if (stoppedWith) return false;
+    stoppedWith = reason;
+    clearTimeout(timer);
+    return true;
+  };
+  const finish = async (reason) => {
+    if (!stop(reason)) return stopped;
+    await clearStatus(pane, statusDir).catch(() => {});
+    resolveStopped(reason);
+    return stopped;
+  };
+  const release = async () => {
+    if (!stop('released')) return stopped;
+    await inFlight?.catch(() => {});
+    await clearStatus(pane, statusDir).catch(() => {});
+    await logger.info('Monitor released its pane.').catch(() => {});
+    resolveStopped('released');
+    return stopped;
+  };
+
+  if (!inProcess) {
     // Best-effort: fire the unlink and exit without waiting on the promise. Signal
     // handlers are not the place to await — a hung filesystem must not block the
     // process from actually terminating on SIGTERM/SIGINT.
-    clearStatus(pane).catch(() => {}).finally(() => {
-      process.exit(signal === 'SIGINT' ? 130 : 143);
-    });
-  };
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
-  process.on('SIGINT', () => shutdown('SIGINT'));
+    const shutdown = (signal) => {
+      if (!stop(signal)) return;
+      clearStatus(pane, statusDir).catch(() => {}).finally(() => {
+        process.exit(signal === 'SIGINT' ? 130 : 143);
+      });
+    };
+    process.on('SIGTERM', () => shutdown('SIGTERM'));
+    process.on('SIGINT', () => shutdown('SIGINT'));
+    process.on('SIGUSR2', () => { release().then(() => process.exit(0)); });
+    stopped.then((reason) => process.exit(reason === 'errors' ? 1 : 0));
+  }
 
   const eventMaxAgeMs = (config.overload?.eventMaxAgeSeconds || 120) * 1000;
-  const tmuxAdapter = {
+  const tmuxAdapter = adapter || {
     capturePane, sendKeys, sendKey, getPaneCommand,
     isClaudeForeground: () => isProcessForeground(pid),
     // Pane-keyed StopFailure markers (written by the hook). The daemon owns the pane,
@@ -833,17 +875,18 @@ export async function startMonitor(pane, pid) {
     readEvent: () => readStopFailureEvent(pane, eventMaxAgeMs),
     clearEvent: () => clearStopFailureEvent(pane),
   };
-  const isAlive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const isAlive = givenIsAlive || (() => { try { process.kill(pid, 0); return true; } catch { return false; } });
 
   const loop = async () => {
     try {
       const result = await processOneTick(state, tmuxAdapter, pane, config, isAlive);
       consecutiveErrors = 0;
+      if (stoppedWith) return;  // released mid-tick: the pane is no longer ours to report on
 
       if (result === 'exit') {
-        await clearStatus(pane).catch(() => {});
         await logger.info('Claude exited. Monitor shutting down.');
-        process.exit(0);
+        await finish('exit');
+        return;
       }
 
       // Published for external consumers (e.g. a tmux status-bar segment) — best-effort,
@@ -855,6 +898,7 @@ export async function startMonitor(pane, pid) {
       // `status` alone doesn't tell a reader the monitor has stopped acting.
       await writeStatus(pane, {
         status: state.status,
+        monitorPid: process.pid,
         waitUntil: Math.floor(state.waitUntil / 1000),
         overloadWaitUntil: Math.floor(state.overloadWaitUntil / 1000),
         safeguardWaitUntil: Math.floor(state.safeguardWaitUntil / 1000),
@@ -865,7 +909,7 @@ export async function startMonitor(pane, pid) {
         interruptedAttempts: state.interruptedAttempts,
         pollIntervalSeconds: config.pollIntervalSeconds,
         gaveUp: !!state._gaveUp,
-      }).catch(() => {});
+      }, statusDir).catch(() => {});
       // The three results that announce a new wake-up time share one shape: seconds until
       // waitUntil, then consume the one-shot lastRateLimitMessage. Set-with-clear is an
       // invariant — a message left behind logs as a spurious detection on a later tick.
@@ -930,25 +974,33 @@ export async function startMonitor(pane, pid) {
       if (result === 'wrap-up-gave-up') await logger.warn(`Wrap-up notice still unanswered after ${config.nearLimitWrapUp.maxRetries} nudges — the nudge never rendered. Holding until it clears.`);
       if (result === 'interrupted-gave-up') await logger.warn(`Stream still truncated after ${config.streamInterrupted.maxRetries} resume attempts. Giving up — the connection may still be down after the wake. Will not retry until it clears.`);
     } catch (err) {
+      if (stoppedWith) return;
       consecutiveErrors++;
       await logger.error(`Monitor tick error: ${err.message}`).catch(() => {});
       if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
-        await clearStatus(pane).catch(() => {});
         await logger.error(`${MAX_CONSECUTIVE_ERRORS} consecutive errors. Pane likely destroyed. Exiting.`).catch(() => {});
-        process.exit(1);
+        await finish('errors');
       }
     }
   };
 
   // Use recursive setTimeout instead of setInterval to prevent concurrent
   // tick execution when a tick takes longer than the poll interval.
-  const scheduleNext = () => {
-    setTimeout(async () => {
-      await loop();
-      scheduleNext();
-    }, config.pollIntervalSeconds * 1000);
+  // Claim the pane in its status file at once, not after the first tick: reconcile reads
+  // the file to know a launcher monitors in-process, and a first tick can take a while.
+  await writeStatus(pane, {
+    status: 'monitoring', monitorPid: process.pid, pollIntervalSeconds: config.pollIntervalSeconds, gaveUp: false,
+  }, statusDir).catch(() => {});
+
+  const tick = () => {
+    if (stoppedWith) return;
+    inFlight = loop().catch(() => {});  // in the launcher, an unhandled rejection would end the session
+    inFlight.then(() => {
+      if (!stoppedWith) timer = setTimeout(tick, config.pollIntervalSeconds * 1000);
+    });
   };
-  loop().then(scheduleNext);
+  tick();
+  return { stopped, release };
 }
 
 // Direct execution: node monitor.js <pane> <pid>

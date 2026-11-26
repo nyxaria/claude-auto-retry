@@ -15,6 +15,7 @@ import { readFile, writeFile, unlink, link, mkdir, appendFile } from 'node:fs/pr
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
+import { readStatus, STATUS_DIR } from './status-file.js';
 
 const execFile = promisify(execFileCb);
 const MONITOR_PATH = join(dirname(fileURLToPath(import.meta.url)), 'monitor.js');
@@ -256,13 +257,18 @@ function isNodeClaudeCli(p) {
 // Our own launcher (`node …/src/launcher.js`). It only ever wraps a claude session, so its
 // presence in a pane is a zero-false-positive marker — used to reach an agent wrapper that
 // embeds claude (e.g. `happier claude`, comm "node") which no comm/script check would find.
+// A node process, whether comm says `node` or (macOS ps, node started by its full path, as
+// the tmux-session launch and the shell wrapper do) node's path cut to 16 characters.
+function isNodeProc(p) {
+  return p.comm === 'node' || baseName((p.args || '').trim().split(/\s+/)[0] || '') === 'node';
+}
 function isLauncher(p) {
-  return p.comm === 'node' && baseName(nodeScript(p.args)) === 'launcher.js';
+  return isNodeProc(p) && baseName(nodeScript(p.args)) === 'launcher.js';
 }
 // The detached monitor we spawn (`node …/src/monitor.js <pane> <pid>`). Excluded when
 // picking a launcher's session child so we never target the monitor as the session.
 function isMonitorProc(p) {
-  return p.comm === 'node' && baseName(nodeScript(p.args)) === 'monitor.js';
+  return isNodeProc(p) && baseName(nodeScript(p.args)) === 'monitor.js';
 }
 // The claude-relative arg string, so isPrintMode (which skips arg[0] = the command) sees
 // the same shape for a node-launched claude as for a bare `claude …`: drop "node <script>".
@@ -366,6 +372,26 @@ export function runningFromPgrep(err, stdout) {
     throw new Error('pgrep matched processes but printed no monitor args (needs full-args output: `pgrep -a` on procps, `-l` on BSD/macOS; busybox prints PIDs only). Refusing to reconcile — cannot verify coverage without risking duplicate monitors.');
   }
   return covered;
+}
+
+// Launchers that run their pane's monitor in-process (no `monitor.js` process for pgrep to
+// find): a launcher covers its pane when the pane's status file names it as the monitoring
+// pid (`monitorPid`). Same shape as runningFromPgrep ("<pane> <claudePid>" → monitoring pid)
+// so planReconcile's per-server pane check applies unchanged. A status naming a pid that is
+// not a launcher in that pane (a stale file, a reused pid) covers nothing.
+// readPaneStatus(pane, socket) → the parsed status file or null.
+export async function inProcessMonitors(panes, processes, readPaneStatus) {
+  const byPid = new Map(processes.map(p => [p.pid, p]));
+  const panePidToPane = new Map(panes.map(p => [p.panePid, p.pane]));
+  const running = new Map();
+  for (const { pane, socket } of panes) {
+    const status = await readPaneStatus(pane, socket);
+    const launcher = byPid.get(Number(status?.monitorPid));
+    if (!launcher || !isLauncher(launcher) || paneForPid(launcher.pid, byPid, panePidToPane) !== pane) continue;
+    const claude = processes.find(c => c.ppid === launcher.pid && !isMonitorProc(c));
+    if (claude) running.set(`${pane} ${claude.pid}`, launcher.pid);
+  }
+  return running;
 }
 
 // Walk pid → ppid chain until we hit a process that is a tmux pane_pid; return that pane.
@@ -485,11 +511,12 @@ async function gather() {
   let pgrepErr = null, monOut = '';
   try { monOut = (await execFile('pgrep', [PGREP_LIST_FLAG, 'node .*src/monitor\\.js'])).stdout; }
   catch (err) { pgrepErr = err; monOut = err.stdout || ''; }
-  return {
-    panes: parsePanes(panesOut),
-    processes: parseProcesses(psOut),
-    running: runningFromPgrep(pgrepErr, monOut),  // throws on unverifiable coverage (Finding 2)
-  };
+  const panes = parsePanes(panesOut);
+  const processes = parseProcesses(psOut);
+  const running = runningFromPgrep(pgrepErr, monOut);  // throws on unverifiable coverage (Finding 2)
+  const inProcess = await inProcessMonitors(panes, processes,
+    (pane, socket) => readStatus(pane, STATUS_DIR, socket || undefined));
+  return { panes, processes, running: new Map([...running, ...inProcess]) };
 }
 
 function armMonitor(pane, pid, socket = null) {

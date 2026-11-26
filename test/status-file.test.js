@@ -127,6 +127,19 @@ describe('per-pane status file', () => {
       }
     });
 
+    it('keeps an old file whose monitoring process is still alive (a launcher just woken from sleep)', async () => {
+      const sweepDir = await mkdtemp(join(tmpdir(), 'car-status-sweep-'));
+      try {
+        const old = Math.floor(Date.now() / 1000) - 1000;
+        await writeFile(join(sweepDir, 'default__live.json'), JSON.stringify({ status: 'monitoring', monitorPid: process.pid, updatedAt: old }));
+        await writeFile(join(sweepDir, 'default__dead.json'), JSON.stringify({ status: 'monitoring', monitorPid: 2 ** 22 + 7, updatedAt: old }));
+        assert.equal(await sweepStaleStatus(sweepDir, 300), 1);
+        assert.deepEqual(await readdir(sweepDir), ['default__live.json']);
+      } finally {
+        await rm(sweepDir, { recursive: true, force: true });
+      }
+    });
+
     it('removes an unparseable .json snapshot', async () => {
       const sweepDir = await mkdtemp(join(tmpdir(), 'car-status-sweep-'));
       try {

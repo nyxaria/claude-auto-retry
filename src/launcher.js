@@ -1,4 +1,4 @@
-import { spawn, fork } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -10,10 +10,9 @@ import { isRateLimited } from './patterns.js';
 import { parseResetTime, calculateWaitMs } from './time-parser.js';
 import { loadConfig, pickMarginSeconds } from './config.js';
 import { createAccountReader, ACCOUNT_SETTLE_MS } from './account.js';
+import { startMonitor } from './monitor.js';
 
 const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
-const MONITOR_PATH = join(__dirname, 'monitor.js');
 
 function findClaudeBinary() {
   try {
@@ -199,14 +198,13 @@ async function launchInteractive(args) {
     try { claude.kill('SIGWINCH'); } catch {}
   });
 
-  // Start monitor as detached background process
-  if (pane) {
-    const monitor = fork(MONITOR_PATH, [pane, String(claude.pid)], {
-      detached: true,
-      stdio: 'ignore',
-    });
-    monitor.unref();
-  }
+  // The monitor runs here, in the launcher's own process: a second node process per
+  // session (the old detached fork) cost ~40 MiB of node baseline for nothing it needs
+  // a process for. SIGUSR2 releases the pane (releaseOnSignal).
+  const exited = new Promise((resolve) => claude.on('exit', (code) => resolve(code ?? 1)));
+  const releaseMonitor = pane
+    ? releaseOnSignal(startMonitor(pane, claude.pid, { inProcess: true }))
+    : async () => {};
 
   // Forward signals to Claude
   for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
@@ -215,9 +213,39 @@ async function launchInteractive(args) {
     });
   }
 
-  return new Promise((resolve) => {
-    claude.on('exit', (code) => resolve(code ?? 1));
-  });
+  const code = await exited;
+  // claude is gone: stop the monitor and clear its status file, but never hold the
+  // launcher (and its pane) open on a tick stuck in a tmux or ps call.
+  await settleWithin(releaseMonitor(), MONITOR_RELEASE_MS);
+  return code;
+}
+
+const MONITOR_RELEASE_MS = 3000;
+
+// `promise`'s value if it settles within `ms`, else undefined; never rejects.
+export function settleWithin(promise, ms) {
+  let timer;
+  const timeout = new Promise((resolve) => { timer = setTimeout(resolve, ms); });
+  return Promise.race([Promise.resolve(promise).catch(() => undefined), timeout])
+    .finally(() => clearTimeout(timer));
+}
+
+// SIGUSR2 releases the pane: the in-process monitor stops and clears its status file, so
+// an updater can arm a fresh monitor on the code now on disk (`node monitor.js <pane>
+// <pid>`, as reconcile does) without touching claude, or exclude-self can leave the pane
+// unmonitored. The handler goes in before the monitor has finished starting, since
+// SIGUSR2's default action would kill the launcher and with it the session's pane. A
+// monitor that fails to start leaves claude running unmonitored, never the launcher dead.
+// Returns the release, idempotent, for the caller's own use on claude's exit.
+export function releaseOnSignal(monitorStarting, proc = process) {
+  const monitor = Promise.resolve(monitorStarting).catch(() => null);
+  let releasing = null;
+  const release = () => {
+    if (!releasing) releasing = monitor.then((m) => m?.release()).catch(() => {});
+    return releasing;
+  };
+  proc.on('SIGUSR2', () => { release(); });
+  return release;
 }
 
 // Read stdin to EOF, but resolve with an empty buffer if NO data has arrived within

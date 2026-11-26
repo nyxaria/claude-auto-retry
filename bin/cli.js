@@ -7,7 +7,7 @@ import { homedir } from 'node:os';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { writeStopFailureEvent, isRetryableError } from '../src/events.js';
-import { sweepStaleStatus } from '../src/status-file.js';
+import { sweepStaleStatus, readStatus } from '../src/status-file.js';
 import { reconcile, excludeSelf, parseRunningMonitors, PGREP_LIST_FLAG } from '../src/reconcile.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -421,6 +421,16 @@ async function cmdExcludeSelf() {
     const mpid = parseRunningMonitors(out).get(`${r.pane} ${r.pid}`);
     if (mpid) { try { process.kill(mpid); console.log(`Stopped existing monitor ${mpid}.`); } catch {} }
   } catch { /* no monitor running for this pane — nothing to stop */ }
+  // A launcher monitoring in-process (claude's parent, named by the pane's status file)
+  // releases the pane on SIGUSR2 and keeps claude running.
+  try {
+    const status = await readStatus(r.pane);
+    const parent = Number(execFileSync('ps', ['-o', 'ppid=', '-p', String(r.pid)], { encoding: 'utf-8' }).trim());
+    if (parent && status?.monitorPid === parent) {
+      process.kill(parent, 'SIGUSR2');
+      console.log(`Released the in-process monitor of launcher ${parent}.`);
+    }
+  } catch { /* no status or claude already gone — nothing to release */ }
 }
 
 // Re-arm a monitor for every live tmux pane running claude that isn't already covered.
